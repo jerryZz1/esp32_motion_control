@@ -1,0 +1,26 @@
+# ===== PlatformIO / VSCode =====
+.pio/
+.cmake/
+.vscode/
+.idea/
+
+# 编译产物 / 临时文件
+*.o
+*.obj
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.d
+*.a
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# Mac / Linux / 编辑器杂项
+.DS_Store
+*.swp
+*~
+
