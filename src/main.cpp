@@ -12,65 +12,90 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-// ===== pins (chassis stepper) =====
+// ===================== PINS =====================
+// --- chassis stepper ---
 #define STEP_R  6
 #define DIR_R   5
 #define STEP_L  37
 #define DIR_L   36
 
-// ===== pins (DC motor: 蛟龙直流电机，PWM + DIR) =====
-// 你之前给过：DC_PWM=17, DI1=18, DI2=8
+// --- axis stepper (confirmed) ---
+#define STEP_Y  1
+#define DIR_Y   2
+#define STEP_Z  16
+#define DIR_Z   15
+
+// --- DC motor (蛟龙螺旋推进) ---
 #define DC_PWM   17
 #define DC_DI1   18
 #define DC_DI2   8
 
-// ===== params =====
+// ===================== PARAMS =====================
+// pulses per revolution
 constexpr int   PPR_WHEEL     = 16000;
-constexpr int   CH_L_PWM      = 1;            // left wheel pwm channel
-constexpr int   CH_R_PWM      = 2;            // right wheel pwm channel
-constexpr int   MAX_FREQ_HZ   = 200000;
-constexpr float MAX_ACC_RPS2  = 5.0f;         // rps/s
+constexpr int   PPR_AXIS      = 32000;
+
+// LEDC channels (avoid collisions)
+constexpr int   CH_L_PWM      = 1;
+constexpr int   CH_R_PWM      = 2;
+constexpr int   CH_Y_PWM      = 3;
+constexpr int   CH_Z_PWM      = 4;
+
+constexpr int   DC_PWM_CH     = 5;
+constexpr int   DC_PWM_FREQ   = 20000;
+constexpr int   DC_PWM_RES    = 10;     // 0..1023
+
+constexpr int   MAX_FREQ_HZ   = 200000; // step pulse max
+constexpr float MAX_ACC_RPS2  = 5.0f;   // rps/s (for wheels & axis)
+
 constexpr float WHEEL_BASE_M  = 0.5f;
 constexpr float WHEEL_R_M     = 0.1f;
 
-constexpr uint32_t CMD_TIMEOUT_MS     = 250;  // 底盘 /cmd_vel 超时置零
-constexpr uint32_t DC_CMD_TIMEOUT_MS  = 250;  // DC /dc_motor_cmd 超时置零
+// timeouts (ms)
+constexpr uint32_t CMD_TIMEOUT_MS      = 250;  // /cmd_vel
+constexpr uint32_t AXIS_TIMEOUT_MS     = 250;  // /cmd_vel_axis
+constexpr uint32_t DC_CMD_TIMEOUT_MS   = 250;  // /dc_motor_cmd
 
-// DC PWM config（与之前一致）
-constexpr int DC_PWM_CH   = 5;        // 避免与 CH_L_PWM/CH_R_PWM 冲突
-constexpr int DC_PWM_FREQ = 20000;
-constexpr int DC_PWM_RES  = 10;       // 0..1023
+// DC smoothing (lightweight)
+constexpr float DC_ALPHA = 0.08f; // 0.05~0.15
 
-// DC 平滑参数（建议先小一些，联调更安全）
-constexpr float DC_ALPHA = 0.08f;     // 一阶低通，越小越平滑（0.05~0.15）
-
-// ===== target/current =====
+// ===================== STATE =====================
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
+// chassis targets/currents (rps)
 float tgt_l = 0.0f, tgt_r = 0.0f;
 float cur_l = 0.0f, cur_r = 0.0f;
 volatile uint32_t last_cmd_ms = 0;
 
+// axis targets/currents (rps or your agreed unit)
+float tgt_y = 0.0f, tgt_z = 0.0f;
+float cur_y = 0.0f, cur_z = 0.0f;
+volatile uint32_t last_axis_ms = 0;
+
+// DC target/current [-1,1]
 float tgt_dc = 0.0f;
 float cur_dc = 0.0f;
 volatile uint32_t last_dc_cmd_ms = 0;
 
 bool invert_left_direction = true;
 
-// ===== micro-ROS handles =====
+// ===================== micro-ROS HANDLES =====================
 rcl_allocator_t    allocator;
 rclc_support_t     support;
 rcl_node_t         node;
 
 rcl_subscription_t sub_cmdvel;
+rcl_subscription_t sub_axis;
 rcl_subscription_t sub_dc;
 
 rclc_executor_t    executor;
 
+// message buffers
 geometry_msgs__msg__Twist  msg_cmdvel;
+geometry_msgs__msg__Twist  msg_axis;
 std_msgs__msg__Float32     msg_dc;
 
-// ---------------- helpers ----------------
+// ===================== HELPERS =====================
 static inline float clampf(float x, float lo, float hi) {
   return (x < lo) ? lo : (x > hi) ? hi : x;
 }
@@ -82,13 +107,13 @@ static void update_speed(float &cur, float tgt, float dt) {
   if (fabs(cur) < 1e-4f) cur = 0.0f;
 }
 
-// 只负责：根据 rps 输出方向 + PWM 频率
-static void stepper_out(int pwm_ch, int /*step_pin*/, int dir_pin, float rps, bool invert_dir=false) {
+// rps -> pulse freq and output using LEDC
+static void stepper_out(int pwm_ch, int dir_pin, float rps, int ppr, bool invert_dir=false) {
   bool dir = (rps >= 0.0f);
   if (invert_dir) dir = !dir;
   digitalWrite(dir_pin, dir ? HIGH : LOW);
 
-  float freq = fabs(rps) * PPR_WHEEL;
+  float freq = fabs(rps) * (float)ppr;
   freq = clampf(freq, 0.0f, (float)MAX_FREQ_HZ);
 
   if (freq < 1.0f) {
@@ -101,11 +126,9 @@ static void stepper_out(int pwm_ch, int /*step_pin*/, int dir_pin, float rps, bo
 }
 
 static void dc_out(float x_norm) {
-  // x_norm: [-1, 1]
   x_norm = clampf(x_norm, -1.0f, 1.0f);
 
   if (fabs(x_norm) < 0.02f) {
-    // 刹停（可按你的驱动器特性改：刹车/滑行）
     digitalWrite(DC_DI1, LOW);
     digitalWrite(DC_DI2, LOW);
     ledcWrite(DC_PWM_CH, 0);
@@ -125,10 +148,11 @@ static void dc_out(float x_norm) {
   ledcWrite(DC_PWM_CH, pwm);
 }
 
-// ---------------- callbacks ----------------
-// /cmd_vel 回调：只写目标 + 更新时间戳（临界区保护）
+// ===================== CALLBACKS =====================
+// /cmd_vel -> chassis target rps
 void cb_cmdvel(const void *msgin) {
   const auto *msg = (const geometry_msgs__msg__Twist *)msgin;
+
   const float v = msg->linear.x;
   const float w = msg->angular.z;
 
@@ -145,11 +169,22 @@ void cb_cmdvel(const void *msgin) {
   portEXIT_CRITICAL(&mux);
 }
 
-// /dc_motor_cmd 回调：只写目标 + 更新时间戳
+// /cmd_vel_axis -> axis target (Y = linear.x, Z = linear.y)
+void cb_axis(const void *msgin) {
+  const auto *msg = (const geometry_msgs__msg__Twist *)msgin;
+
+  portENTER_CRITICAL(&mux);
+  tgt_y = msg->linear.x;
+  tgt_z = msg->linear.y;
+  last_axis_ms = millis();
+  portEXIT_CRITICAL(&mux);
+}
+
+// /dc_motor_cmd -> DC target [-1,1]
 void cb_dc(const void *msgin) {
   const auto *msg = (const std_msgs__msg__Float32 *)msgin;
-  float x = msg->data;
-  x = clampf(x, -1.0f, 1.0f);
+
+  float x = clampf(msg->data, -1.0f, 1.0f);
 
   portENTER_CRITICAL(&mux);
   tgt_dc = x;
@@ -157,6 +192,7 @@ void cb_dc(const void *msgin) {
   portEXIT_CRITICAL(&mux);
 }
 
+// ===================== ROS ENTITY CREATE =====================
 bool create_ros() {
   allocator = rcl_get_default_allocator();
   if (rclc_support_init(&support, 0, NULL, &allocator) != RCL_RET_OK) return false;
@@ -169,6 +205,13 @@ bool create_ros() {
         ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
         "cmd_vel") != RCL_RET_OK) return false;
 
+  // /cmd_vel_axis
+  if (rclc_subscription_init_default(
+        &sub_axis,
+        &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
+        "cmd_vel_axis") != RCL_RET_OK) return false;
+
   // /dc_motor_cmd
   if (rclc_subscription_init_default(
         &sub_dc,
@@ -176,29 +219,44 @@ bool create_ros() {
         ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
         "dc_motor_cmd") != RCL_RET_OK) return false;
 
-  // executor: 2 subs
-  if (rclc_executor_init(&executor, &support.context, 2, &allocator) != RCL_RET_OK) return false;
+  // executor: 3 subs
+  if (rclc_executor_init(&executor, &support.context, 3, &allocator) != RCL_RET_OK) return false;
 
   if (rclc_executor_add_subscription(&executor, &sub_cmdvel, &msg_cmdvel, cb_cmdvel, ON_NEW_DATA) != RCL_RET_OK) return false;
-  if (rclc_executor_add_subscription(&executor, &sub_dc, &msg_dc, cb_dc, ON_NEW_DATA) != RCL_RET_OK) return false;
+  if (rclc_executor_add_subscription(&executor, &sub_axis,   &msg_axis,   cb_axis,   ON_NEW_DATA) != RCL_RET_OK) return false;
+  if (rclc_executor_add_subscription(&executor, &sub_dc,     &msg_dc,     cb_dc,     ON_NEW_DATA) != RCL_RET_OK) return false;
 
   return true;
 }
 
+static void fini_ros_entities() {
+  rclc_executor_fini(&executor);
+
+  rcl_subscription_fini(&sub_cmdvel, &node);
+  rcl_subscription_fini(&sub_axis,   &node);
+  rcl_subscription_fini(&sub_dc,     &node);
+
+  rcl_node_fini(&node);
+  rclc_support_fini(&support);
+  rcl_reset_error();
+}
+
+// ===================== micro-ROS TASK =====================
 void microros_task(void *p) {
   (void)p;
 
   while (true) {
-    // 1) 等 agent
+    // 1) wait agent
     while (rmw_uros_ping_agent(1000, 1) != RMW_RET_OK) {
       vTaskDelay(1000 / portTICK_PERIOD_MS);
     }
+
     if (!create_ros()) {
       vTaskDelay(1000 / portTICK_PERIOD_MS);
       continue;
     }
 
-    // 2) 正常 spin + 掉线检测
+    // 2) run + reconnect
     int fail = 0;
     uint32_t last_ping = millis();
 
@@ -211,42 +269,50 @@ void microros_task(void *p) {
         else fail = 0;
 
         if (fail >= 3) {
-          // 清理
-          rclc_executor_fini(&executor);
-          rcl_subscription_fini(&sub_cmdvel, &node);
-          rcl_subscription_fini(&sub_dc, &node);
-          rcl_node_fini(&node);
-          rclc_support_fini(&support);
-          rcl_reset_error();
+          fini_ros_entities();
           break;
         }
         last_ping = now;
       }
+
       vTaskDelay(5 / portTICK_PERIOD_MS);
     }
   }
 }
 
+// ===================== SETUP/LOOP =====================
 void setup() {
   Serial.begin(115200);
   delay(300);
 
   set_microros_serial_transports(Serial);
 
-  // --- chassis stepper IO ---
+  // --- DIR pins ---
   pinMode(DIR_L, OUTPUT);
   pinMode(DIR_R, OUTPUT);
+  pinMode(DIR_Y, OUTPUT);
+  pinMode(DIR_Z, OUTPUT);
+
   digitalWrite(DIR_L, HIGH);
   digitalWrite(DIR_R, HIGH);
+  digitalWrite(DIR_Y, HIGH);
+  digitalWrite(DIR_Z, HIGH);
 
+  // --- Stepper PWM pins ---
   ledcAttachPin(STEP_L, CH_L_PWM);
   ledcAttachPin(STEP_R, CH_R_PWM);
+  ledcAttachPin(STEP_Y, CH_Y_PWM);
+  ledcAttachPin(STEP_Z, CH_Z_PWM);
 
   ledcSetup(CH_L_PWM, 1000, 8);
   ledcSetup(CH_R_PWM, 1000, 8);
+  ledcSetup(CH_Y_PWM, 1000, 8);
+  ledcSetup(CH_Z_PWM, 1000, 8);
 
   ledcWrite(CH_L_PWM, 0);
   ledcWrite(CH_R_PWM, 0);
+  ledcWrite(CH_Y_PWM, 0);
+  ledcWrite(CH_Z_PWM, 0);
 
   // --- DC motor IO ---
   pinMode(DC_DI1, OUTPUT);
@@ -261,6 +327,7 @@ void setup() {
   // init timestamps
   uint32_t now = millis();
   last_cmd_ms = now;
+  last_axis_ms = now;
   last_dc_cmd_ms = now;
 
   xTaskCreatePinnedToCore(microros_task, "uros", 8192, NULL, 1, NULL, 1);
@@ -272,36 +339,51 @@ void loop() {
   float dt = (now_us - last_us) / 1e6f;
   last_us = now_us;
 
-  float local_tgt_l, local_tgt_r, local_tgt_dc;
-  uint32_t last_ms, last_dc_ms;
+  // read targets atomically
+  float local_tgt_l, local_tgt_r;
+  float local_tgt_y, local_tgt_z;
+  float local_tgt_dc;
+  uint32_t last_ms, last_axis, last_dc;
 
   portENTER_CRITICAL(&mux);
   local_tgt_l  = tgt_l;
   local_tgt_r  = tgt_r;
+  local_tgt_y  = tgt_y;
+  local_tgt_z  = tgt_z;
   local_tgt_dc = tgt_dc;
-  last_ms      = last_cmd_ms;
-  last_dc_ms   = last_dc_cmd_ms;
+
+  last_ms   = last_cmd_ms;
+  last_axis = last_axis_ms;
+  last_dc   = last_dc_cmd_ms;
   portEXIT_CRITICAL(&mux);
 
-  // 底盘超时置零（安全兜底）
+  // timeouts (local override)
   if (millis() - last_ms > CMD_TIMEOUT_MS) {
     local_tgt_l = 0.0f;
     local_tgt_r = 0.0f;
   }
-
-  // DC 超时置零（安全兜底）
-  if (millis() - last_dc_ms > DC_CMD_TIMEOUT_MS) {
+  if (millis() - last_axis > AXIS_TIMEOUT_MS) {
+    local_tgt_y = 0.0f;
+    local_tgt_z = 0.0f;
+  }
+  if (millis() - last_dc > DC_CMD_TIMEOUT_MS) {
     local_tgt_dc = 0.0f;
   }
 
-  // 底盘加减速
+  // ramp wheels & axis
   update_speed(cur_l, local_tgt_l, dt);
   update_speed(cur_r, local_tgt_r, dt);
+  update_speed(cur_y, local_tgt_y, dt);
+  update_speed(cur_z, local_tgt_z, dt);
 
-  stepper_out(CH_L_PWM, STEP_L, DIR_L, cur_l, invert_left_direction);
-  stepper_out(CH_R_PWM, STEP_R, DIR_R, cur_r, false);
+  // outputs
+  stepper_out(CH_L_PWM, DIR_L, cur_l, PPR_WHEEL, invert_left_direction);
+  stepper_out(CH_R_PWM, DIR_R, cur_r, PPR_WHEEL, false);
 
-  // DC 平滑（一阶低通，不建议在 ESP32 做复杂安全层）
+  stepper_out(CH_Y_PWM, DIR_Y, cur_y, PPR_AXIS, false);
+  stepper_out(CH_Z_PWM, DIR_Z, cur_z, PPR_AXIS, false);
+
+  // DC smoothing + output
   cur_dc = (1.0f - DC_ALPHA) * cur_dc + DC_ALPHA * local_tgt_dc;
   if (fabs(cur_dc) < 1e-3f) cur_dc = 0.0f;
   dc_out(cur_dc);
